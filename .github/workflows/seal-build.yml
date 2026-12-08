@@ -1,0 +1,105 @@
+# Seal build: upstream ships no GitHub Actions workflow that builds or tests
+# mssql-jdbc (its CI runs on Azure DevOps). This follows the README's
+# "Build the JAR files" section: `mvn install -Pjre17` against a live SQL Server
+# whose connection string is passed in `mssql_jdbc_test_connection_properties`.
+name: Seal build
+
+on:
+  workflow_dispatch:
+    inputs:
+      test-filter:
+        description: "Surefire -Dtest selector; empty runs the full suite"
+        required: false
+        default: ""
+
+jobs:
+  build:
+    name: Build and test (jre17)
+    runs-on: ubuntu-latest
+    timeout-minutes: 50
+    env:
+      mssql_jdbc_test_connection_properties: "jdbc:sqlserver://localhost:1433;user=sa;password=SealBuild!Passw0rd;encrypt=false;trustServerCertificate=true;"
+    steps:
+      - uses: actions/checkout@v4
+
+      # The public jar's manifest records Build-Jdk 18.0.2 (compiled with -Pjre17).
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '18'
+          cache: maven
+
+      # Started with docker run (not a job service container) so its server log is
+      # not dumped after the test report at job teardown.
+      - name: Start SQL Server 2019
+        run: |
+          docker run -d --name mssql -p 1433:1433 \
+            -e ACCEPT_EULA=Y -e 'MSSQL_SA_PASSWORD=SealBuild!Passw0rd' -e MSSQL_PID=Developer \
+            mcr.microsoft.com/mssql/server:2019-latest
+          for i in $(seq 1 90); do
+            if docker logs mssql 2>&1 | grep -q "SQL Server is now ready for client connections"; then
+              echo "SQL Server ready"; sleep 5; exit 0
+            fi
+            sleep 2
+          done
+          docker logs mssql
+          exit 1
+
+      - name: Build and test
+        run: |
+          mvn -v
+          if [ -n "${{ inputs.test-filter }}" ]; then
+            mvn -B -e install -Pjre17 -Dtest='${{ inputs.test-filter }}' -DfailIfNoSpecifiedTests=false -Dsurefire.failIfNoSpecifiedTests=false
+          else
+            mvn -B -e install -Pjre17
+          fi
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: mssql-jdbc-jre17
+          path: target/mssql-jdbc-11.2.2.jre17.jar
+          if-no-files-found: error
+
+      - name: Stop SQL Server
+        if: always()
+        run: docker rm -f mssql > /dev/null
+
+      - name: Test summary and skipped tests
+        if: always()
+        run: |
+          python3 - <<'EOF'
+          import glob, xml.etree.ElementTree as ET
+          from collections import defaultdict
+          # Skip reasons for upstream's message-less JUnit Assume / @Disabled skips.
+          KNOWN = {
+              "testUnicodeCharToNchar": "upstream Assume(isWindows): H2-dependent test runs on Windows only",
+              "testBasicConnectionAAD": "upstream Assume(azureServer configured): needs an Azure SQL server + AAD credentials",
+              "testKillSession": "@Disabled in version patch: timing race, query completes before the kill thread fires on a local server",
+          }
+          tot = dict(tests=0, failures=0, errors=0, skipped=0)
+          classes = 0
+          skipped = defaultdict(list)
+          failed = []
+          for f in sorted(glob.glob("target/surefire-reports/TEST-*.xml")):
+              r = ET.parse(f).getroot()
+              classes += 1
+              for k in tot:
+                  tot[k] += int(r.get(k, 0))
+              for tc in r.iter("testcase"):
+                  name = f"{tc.get('classname')}.{tc.get('name')}"
+                  s = tc.find("skipped")
+                  if s is not None:
+                      reason = KNOWN.get(tc.get("name")) or (s.get("message") or (s.text or "").strip() or "no message").splitlines()[0][:200]
+                      skipped[reason].append(name)
+                  if tc.find("failure") is not None or tc.find("error") is not None:
+                      failed.append(name)
+          if failed:
+              print("FAILED TESTS:")
+              for n in failed:
+                  print(f"  {n}")
+          print("SKIPPED TESTS (by reason):")
+          for reason, names in sorted(skipped.items(), key=lambda kv: -len(kv[1])):
+              print(f"  [{len(names)}] {reason}: {', '.join(n.rsplit('.', 2)[-2] + '.' + n.rsplit('.', 1)[-1] for n in names)}")
+          print(f"TEST CLASSES: {classes}")
+          print(f"TESTS RUN: {tot['tests']}, PASSED: {tot['tests'] - tot['failures'] - tot['errors'] - tot['skipped']}, FAILURES: {tot['failures']}, ERRORS: {tot['errors']}, SKIPPED: {tot['skipped']}")
+          EOF
